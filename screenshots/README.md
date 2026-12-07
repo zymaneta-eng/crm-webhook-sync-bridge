@@ -1,21 +1,25 @@
 # Screenshots
 
-### підсумок тестів
+### Test suite run
 
-![підсумок тестів](01_tests.png)
+![Test suite run](01_tests.png)
 
-### виклик API на підготовлених демо-даних і відповідь
+### API call: event waiting in the retry queue
 
-![виклик API на підготовлених демо-даних і відповідь](03_api_call1_get-events-retry-pending.png)
+`GET /events?status_filter=retry_pending` returns an event whose simulated CRM delivery timed out (attempt 1 of 3).
 
-### виклик API на підготовлених демо-даних і відповідь
+![API call: event waiting in the retry queue](03_api_call1_get-events-retry-pending.png)
 
-![виклик API на підготовлених демо-даних і відповідь](03_api_call2_post-events-retry-pending.png)
+### API call: retry sweep delivers the pending event
 
-### документація API
+`POST /events/retry-pending` re-delivers the same event, which moves to `delivered` on attempt 2.
 
-![документація API](03_api_docs.png)
+![API call: retry sweep delivers the pending event](03_api_call2_post-events-retry-pending.png)
 
-### довідка CLI
+### Swagger UI: API endpoints and schemas
 
-![довідка CLI](04_cli_1.png)
+![Swagger UI: API endpoints and schemas](03_api_docs.png)
+
+### CLI help
+
+![CLI help](04_cli_1.png)

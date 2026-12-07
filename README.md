@@ -1,98 +1,172 @@
-# CRM Webhook Sync Bridge & Reliable Integration Gateway
+# CRM Webhook Sync Bridge
 
-[![Production Ready](https://img.shields.io/badge/Status-Production%20Ready-success.svg)](#)
-[![Python Version](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](#)
-[![Reliability](https://img.shields.io/badge/Delivery-Guaranteed%20At--Least--Once-brightgreen.svg)](#)
-[![License](https://img.shields.io/badge/License-Proprietary%20Commercial-amber.svg)](#-commercial-licensing--deployment)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](#)
+[![FastAPI](https://img.shields.io/badge/API-FastAPI-009688.svg)](#)
+[![Storage: SQLite](https://img.shields.io/badge/Storage-SQLite-003B57.svg)](#)
+[![License](https://img.shields.io/badge/License-Proprietary%20Commercial-orange.svg)](#-commercial-licensing--deployment)
 
-Industrial-grade, asynchronous webhook processing middleware designed for mission-critical synchronization between web forms, payment gateways (Monobank, Stripe, LiqPay), Telegram bots, and enterprise CRMs (KeyCRM, SalesDrive, HubSpot, Pipedrive).
+Webhook ingestion middleware built with **FastAPI**. It verifies HMAC-SHA256 signatures, deduplicates repeated deliveries, normalizes payloads from different sources into one canonical CRM event, and keeps every event in an auditable SQLite log with a retry queue and a Dead-Letter Queue (DLQ) that operators can inspect and replay through a REST API.
+
+> This repository is a public showcase. The source code is closed and available under a commercial license (see [Commercial Licensing & Deployment](#-commercial-licensing--deployment)).
 
 ---
 
-## 🎯 Business Problem & Solution
+## 🎯 Problem
 
-Standard webhook integrations frequently lose customer leads and payment confirmations when target CRMs experience maintenance, temporary outages, or rate limits. Missing webhook notifications directly cause lost sales, unfulfilled orders, and accounting discrepancies.
+Payment providers, landing pages, and partner systems send webhooks once and expect a fast answer. When a request is forged, sent twice, or arrives while the CRM is unavailable, a naive integration either loses the event or processes it twice. The bridge puts a verification, deduplication, and audit layer between the webhook source and the CRM, so every event is accounted for and failed deliveries can be retried or replayed instead of disappearing.
 
-**CRM Webhook Sync Bridge** acts as an unbreakable buffer and transformation layer. It validates cryptographical HMAC signatures, queues incoming events instantly, performs bidirectional schema mapping, and guarantees at-least-once delivery with automated exponential retries and Dead Letter Queue (DLQ) failover.
+---
 
+## 🏗 How It Works
+
+```mermaid
+flowchart LR
+    SRC["Webhook source<br/>(payment gateway, landing form, partner sync)"]
+    API["POST /webhooks/{source_type}<br/>FastAPI"]
+    SIG{"HMAC-SHA256<br/>valid?"}
+    DUP{"Already<br/>delivered?"}
+    MAP["Mapper<br/>→ UnifiedCRMEvent"]
+    DEL["Delivery stage"]
+    LOG[("SQLite audit log")]
+
+    SRC --> API --> SIG
+    SIG -- "no → 401, REJECTED_SIGNATURE" --> LOG
+    SIG -- yes --> DUP
+    DUP -- "yes → DUPLICATE_IGNORED" --> LOG
+    DUP -- no --> MAP --> DEL
+    DEL -- "success → DELIVERED" --> LOG
+    DEL -- "failure → RETRY_PENDING / DEAD_LETTER" --> LOG
 ```
- Inbound Webhook Event          CRM Sync Bridge Architecture                    Enterprise CRM
-┌───────────────────────┐    ┌──────────────────────────────────────────┐    ┌─────────────────┐
-│ • Checkout Payment    │    │ • HMAC-SHA256 Cryptographic Verification │    │ • KeyCRM        │
-│ • Lead Form Submit    │───>│ • Instant Zero-Loss Ingest & Deduplication│───>│ • SalesDrive    │
-│ • Telegram Bot Action │    │ • Exponential Backoff Retry Worker Pool │    │ • HubSpot / CRM │
-│ • Billing Subscription│    │ • Dead Letter Queue (DLQ) & Audit Log    │    │ • Google Sheets │
-└───────────────────────┘    └──────────────────────────────────────────┘    └─────────────────┘
-```
+
+Every event ends in one of five statuses: `DELIVERED`, `RETRY_PENDING`, `DEAD_LETTER`, `DUPLICATE_IGNORED`, or `REJECTED_SIGNATURE`.
 
 ---
 
-## ⚡ Core Capabilities
+## ⚡ What the Core Engine Includes
 
-- **Zero-Loss Asynchronous Ingest:**
-  - Fast response to inbound webhooks (< 15 ms) with HTTP 200/202 to satisfy provider timeout limits.
-  - Event payload buffered safely to persistent storage before downstream execution.
-- **Security & Integrity Perimeter:**
-  - HMAC-SHA256 signature verification preventing spoofed or forged webhook requests.
-  - Replay attack mitigation via timestamp window verification and nonce deduplication.
-- **Reliable Retry Mechanism & Dead Letter Queue (DLQ):**
-  - Jittered exponential backoff retry policy for downstream network errors and HTTP 429/500/503.
-  - Failed events automatically transition to DLQ with full payload and error stack for operator replay.
-- **Bidirectional Data Mapping & Transformation:**
-  - Dynamic field transformation (custom form inputs -> normalized CRM contact / lead fields).
-  - Phone normalization to E.164 and monetary normalization to integer cents/kopiykas.
+- **Signature verification**
+  - HMAC-SHA256 over the request body, sent in the `X-Webhook-Signature: sha256=<hex>` header.
+  - Constant-time comparison with `hmac.compare_digest`. Both the raw body and its canonical JSON form are accepted.
+  - Requests with a missing or invalid signature are rejected with HTTP 401 and recorded in the audit log.
+- **Idempotent ingestion**
+  - Each event gets a deterministic ID from the source identifier (`event_id`, `orderReference`, `lead_id`, `order_no`) or, if none is present, from a SHA-256 hash of the payload.
+  - A repeated delivery of an already delivered event is returned as `DUPLICATE_IGNORED` and is not processed again.
+  - The package also includes a Redis `SET NX` idempotency helper with an in-memory fallback. It is unit-tested and available for custom deployments; the default ingestion path deduplicates against the SQLite audit log.
+- **Payload mapping**
+  - Three built-in source types are normalized into one `UnifiedCRMEvent` model (customer, contact fields, product, amount, currency, payment status):
+    - `payment_gateway`: payment status mapping and a `grant_telegram_access` flag for approved payments.
+    - `dropship_sheet_sync`: partner payout calculated as selling price minus wholesale price, plus tracking number.
+    - `landing_form` (default): lead capture from web forms.
+- **Retry queue and Dead-Letter Queue**
+  - A failed delivery is stored as `RETRY_PENDING` and moves to `DEAD_LETTER` after `MAX_RETRY_ATTEMPTS` (default: 3).
+  - A retry sweep runs on demand through the API (`POST /events/retry-pending`) or the CLI (`--retry-pending`).
+  - Any `RETRY_PENDING` or `DEAD_LETTER` event can be replayed manually (`POST /events/{event_id}/replay`). Delivered or rejected events cannot be replayed.
+- **Failure simulation for testing**
+  - Downstream outages can be simulated per event (`_simulate_fail` in the payload) or for the whole service, so the retry and DLQ paths can be demonstrated without a real CRM.
+- **Audit and metrics**
+  - Every event is stored with its raw payload, mapped event, attempt count, last error, and timestamps.
+  - `GET /metrics` returns totals for ingested, delivered, DLQ, rejected, and duplicate events, and the success rate.
+
+### Delivery stage: scope of the core
+
+The core engine ships with a **sandbox delivery stage**: it does not make outbound HTTP calls to a CRM. A connector for your CRM is added during a turnkey deployment (see below).
 
 ---
 
-## 📊 Performance & Reliability Metrics
+## 🔌 Custom Integrations (Available on Request)
 
-Tested under stress load simulating simultaneous e-commerce flash sales:
+The following are **not part of the core engine**. They are built per project on top of the mapping and delivery stages:
 
-| Metric | Measured Value | Standard Integration Script |
+- **CRM connectors:** KeyCRM, SalesDrive, HubSpot, Pipedrive, or any CRM with an HTTP API.
+- **Source-specific adapters:** Monobank, Stripe, LiqPay, and other payment providers with their own signature schemes and payload formats.
+- **Scheduled retry worker** and a production database setup for your infrastructure.
+
+---
+
+## 🌐 REST API
+
+| Method | Endpoint | Purpose |
 | :--- | :--- | :--- |
-| **Ingress Latency (Ack to Provider)** | **12.4 ms** | 450–1,200 ms |
-| **Throughput (Concurrent Ingest)** | **4,200 events/sec** | 60–120 events/sec |
-| **Event Loss Rate during Outages** | **0.00% (Guaranteed DLQ)** | 18–35% lost events |
-| **Delivery Success Rate** | **100% (Post-Retry)** | 84.6% |
-| **Recovery Time from DLQ** | **Instant (1-click replay)** | Manual data entry |
+| `GET` | `/health` | Health check |
+| `POST` | `/webhooks/{source_type}` | Receive a signed webhook |
+| `GET` | `/events?status_filter=...` | List audit records, optionally by status |
+| `GET` | `/metrics` | Event totals and success rate |
+| `POST` | `/events/retry-pending` | Run a retry sweep over `RETRY_PENDING` events |
+| `POST` | `/events/{event_id}/replay` | Replay a failed event |
+
+Interactive OpenAPI documentation is served at `/docs` (Swagger UI) and `/redoc`.
 
 ---
 
-## 🖼️ Architecture & Operator Dashboard Preview
+## 🧰 Technology Stack
 
-*Web operator panel for viewing live event telemetry, inspect payloads, and replay failed deliveries.*
+- Python 3.10+, FastAPI, Uvicorn, Pydantic v2
+- SQLite for the audit log, retry queue, and DLQ
+- Argparse CLI for demo runs and retry sweeps
+- Pytest test suite and Ruff linting, run in GitHub Actions CI
+- Dockerfile and Docker Compose configuration included
 
+---
+
+## 🚀 Running the Core (Licensed Customers)
+
+The source code is delivered under a commercial license. With the source in place:
+
+```bash
+# Install
+pip install -e . -r requirements.txt
+cp .env.example .env   # set WEBHOOK_HMAC_SECRET
+
+# Start the API (Swagger UI at http://localhost:8000/docs)
+uvicorn crm_webhook_sync_bridge.main:app --port 8000
+
+# Run the built-in demo scenario, then a retry sweep
+python -m crm_webhook_sync_bridge.cli --run-demo
+python -m crm_webhook_sync_bridge.cli --retry-pending
+
+# Tests and lint
+pytest -v
+ruff check src tests
 ```
-+------------------------------------------------------------------------------------+
-|  CRM WEBHOOK SYNC BRIDGE -- TELEMETRY & EVENT AUDIT                                |
-+------------------------------------------------------------------------------------+
-|  Total Events: 142,500  |  Delivered: 142,488 (99.99%)  |  DLQ Pending: 12         |
-+------------------------------------------------------------------------------------+
-|  Event ID  | Source        | Target CRM  | Status    | Retries | Ingest Time       |
-|  ev_89210  | Monobank      | KeyCRM      | DELIVERED | 0       | 2026-11-03 13:01  |
-|  ev_89211  | Website Form  | SalesDrive  | DELIVERED | 1       | 2026-11-03 13:02  |
-|  ev_89212  | Stripe Webhook| KeyCRM      | RETRYING  | 2       | 2026-11-03 13:03  |
-+------------------------------------------------------------------------------------+
-|  [ Replay Selected DLQ ]   [ Export Delivery Audit Log ]   [ View HMAC Secrets ]   |
-+------------------------------------------------------------------------------------+
-```
 
-![документація API](screenshots/03_api_docs.png)
+The demo scenario sends five synthetic webhooks: a valid payment, an exact duplicate, a forged signature, a partner order sync, and a lead that hits a simulated outage.
 
-![підсумок тестів](screenshots/01_tests.png)
+### Configuration
 
-![довідка CLI](screenshots/04_cli_1.png)
+| Variable | Purpose | Default |
+| :--- | :--- | :--- |
+| `WEBHOOK_HMAC_SECRET` | Shared secret for signature verification | demo value; replace it |
+| `BRIDGE_DB_PATH` | SQLite database path | `data/webhook_bridge.db` |
+| `MAX_RETRY_ATTEMPTS` | Attempts before an event moves to the DLQ | `3` |
+| `REDIS_URL` | Redis URL for the optional idempotency helper | `redis://localhost:6379/0` |
 
-Усі скріншоти (5): [screenshots/](screenshots/README.md)
+---
+
+## 🖼️ Screenshots
+
+![Swagger UI: API endpoints and schemas](screenshots/03_api_docs.png)
+
+![API call: event waiting in the retry queue](screenshots/03_api_call1_get-events-retry-pending.png)
+
+![API call: retry sweep delivers the pending event](screenshots/03_api_call2_post-events-retry-pending.png)
+
+![CLI help](screenshots/04_cli_1.png)
+
+All screenshots (5): [screenshots/](screenshots/README.md)
 
 ---
 
 ## 💼 Commercial Licensing & Deployment
 
-This production module is developed and maintained by **Nataliia Zyma**.
+This module is developed and maintained by **Nataliia Zyma**.
 
-The core engine is closed-source proprietary software available for **commercial licensing**, **custom enterprise integration**, or **turnkey CRM middleware deployment**:
-- **Direct Email:** [`zymaneta@gmail.com`](mailto:zymaneta@gmail.com)
+The source code is proprietary and available for **commercial licensing** or as a **turnkey deployment** with connectors for your payment providers and CRM:
+
+- **Email:** [`zymaneta@gmail.com`](mailto:zymaneta@gmail.com)
 - **GitHub:** [@zymaneta-eng](https://github.com/zymaneta-eng)
-- **Turnkey Integration:** Custom endpoints for your payment provider, CRM, ERP, and accounting systems.
-- **SLA & Response:** Inquiries are reviewed and answered within 2–4 business hours.
+
+---
+
+## 🔗 Related Solutions
+
+- [**Digital Product Store Bot**](https://github.com/zymaneta-eng/digital-product-store-bot): a Telegram storefront that issues license keys only after a signed payment confirmation. It is a separate product; connecting it to this bridge is a custom integration.
